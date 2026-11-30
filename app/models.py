@@ -75,6 +75,7 @@ class PacketView(BaseModel):
 
 
 class SystemState(BaseModel):
+    session: int = 0  # drill round; increments on reset / restart
     hardware_slots: int
     slots: List[SlotView]
     selected_channels: List[str]

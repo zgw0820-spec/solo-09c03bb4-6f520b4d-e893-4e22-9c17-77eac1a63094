@@ -14,13 +14,25 @@ Rules implemented (see README):
     no withdraw is in progress; everything else is software-forwarded.
   * Every numbered packet is delivered exactly once to each subscriber port,
     and the per-port delivery path is queryable by (channel, seq).
+
+Receipt safety
+--------------
+The receipt API addresses an operation by a bare integer ``op_id``.  A reset
+(or a process restart) empties the operation table, so a receipt from a
+previous drill round must never be resolved against an operation of the
+current one.  The engine therefore never reuses an op_id: the caller may inject
+``op_id_source`` (the durable ledger used by the service), which hands out
+strictly increasing integers across resets and restarts.  Without a source the
+engine keeps its own counter starting at 1 (unit tests only).  A receipt for an
+id that is not in ``self.operations`` is rejected with 404 and has no side
+effects.
 """
 from __future__ import annotations
 
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 HARDWARE_SLOTS = 2
 
@@ -104,7 +116,13 @@ class PacketRecord:
 
 
 class MulticastEngine:
-    def __init__(self, provisioned: Dict[str, List[str]], slot_count: int = HARDWARE_SLOTS):
+    def __init__(
+        self,
+        provisioned: Dict[str, List[str]],
+        slot_count: int = HARDWARE_SLOTS,
+        op_id_source: Optional[Callable[[], int]] = None,
+        session: int = 0,
+    ):
         self._lock = threading.RLock()
         self.slot_count = slot_count
         self.channels: Dict[str, ChannelState] = {
@@ -117,7 +135,12 @@ class MulticastEngine:
         self.operations: Dict[int, Operation] = {}
         self.packets: Dict[Tuple[str, int], PacketRecord] = {}
         self.events: List[Dict[str, object]] = []
+        # A durable source makes ids unique across engine instances (resets and
+        # restarts).  The in-process counter is only the fallback for tests.
+        self._op_id_source = op_id_source
         self._next_op_id = 1
+        # drill round this engine belongs to (informational, also in /state)
+        self.session = session
 
     # ------------------------------------------------------------------ utils
     def _log(self, kind: str, **detail: object) -> None:
@@ -186,8 +209,18 @@ class MulticastEngine:
 
     # ------------------------------------------------------------- allocation
     def _new_op(self, channel: str, kind: str, slot: int) -> Operation:
+        # Reserve the id *before* touching any table/slot state.  With the
+        # durable source this fsyncs the high-water mark; if that fails the
+        # exception propagates and the caller leaves the drill untouched.
+        if self._op_id_source is not None:
+            op_id = self._op_id_source()
+        else:
+            op_id = self._next_op_id
+            self._next_op_id += 1
+        if op_id in self.operations:  # defensive: ids must never be reused
+            raise AssertionError(f"operation id {op_id} already exists")
         op = Operation(
-            op_id=self._next_op_id,
+            op_id=op_id,
             channel=channel,
             kind=kind,
             state=PENDING,
@@ -195,7 +228,6 @@ class MulticastEngine:
             note=None,
             created_at=time.time(),
         )
-        self._next_op_id += 1
         self.operations[op.op_id] = op
         return op
 
@@ -325,7 +357,10 @@ class MulticastEngine:
         with self._lock:
             op = self.operations.get(op_id)
             if op is None:
-                raise NotFoundError(f"unknown operation: {op_id}")
+                # An id from an earlier drill round (or an unknown one).  It
+                # must not resolve to any current operation, so reject it
+                # before touching slots, channels, backfill or packets.
+                raise NotFoundError(f"unknown or expired operation: {op_id}")
             if op.state != PENDING:
                 raise ConflictError(f"operation {op_id} already {op.state}")
             ch = self.channels[op.channel]
@@ -485,6 +520,7 @@ class MulticastEngine:
                         "op_id": lease.withdraw_op_id or lease.install_op_id,
                     })
             return {
+                "session": self.session,
                 "hardware_slots": self.slot_count,
                 "slots": slot_views,
                 "selected_channels": list(self._selected_order),

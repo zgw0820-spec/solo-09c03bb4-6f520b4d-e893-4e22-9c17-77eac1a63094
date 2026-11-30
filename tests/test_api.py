@@ -1,6 +1,8 @@
 """End-to-end API tests using FastAPI's TestClient (httpx transport)."""
 import unittest
 
+import _support  # noqa: F401  (must precede app.main: isolates the ledger dir)
+
 from fastapi.testclient import TestClient
 
 from app.main import PROVISIONED, app
@@ -104,6 +106,14 @@ class ApiTests(unittest.TestCase):
         c.post("/channels/ch-news/packets", json={"seq": 1})
         r = c.post("/channels/ch-news/packets", json={"seq": 1})
         self.assertEqual(r.status_code, 409)
+
+    def test_status_and_session_are_exposed(self):
+        c = self.client
+        status = c.get("/admin/status").json()
+        self.assertIn("session", status)
+        self.assertGreaterEqual(status["next_op_id"], 1)
+        self.assertEqual(c.get("/state").json()["session"], status["session"])
+        self.assertEqual(c.get("/").json()["session"], status["session"])
 
 
 if __name__ == "__main__":

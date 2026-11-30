@@ -6,8 +6,19 @@ services:
     ports:
       - "8000:8000"
     restart: unless-stopped
+    environment:
+      # Durable op-id ledger + drill session counter.  The drill state itself
+      # stays in memory, so a restart starts empty but keeps counting op ids.
+      DRILL_STATE_DIR: /data
+    volumes:
+      - drill-state:/data
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/state', timeout=2).status==200 else 1)"]
       interval: 10s
       timeout: 3s
       retries: 5
+
+volumes:
+  # Named volume: reused by `docker compose restart` and `up` after `down`.
+  # `docker compose down -v` starts a brand-new data volume (fresh id space).
+  drill-state:
